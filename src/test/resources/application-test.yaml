@@ -1,0 +1,17 @@
+spring:
+  flyway:
+    enabled: true
+  jpa:
+    hibernate:
+      ddl-auto: validate
+
+app:
+  jwt:
+    secret: test-only-jwt-secret-key-must-be-at-least-32-bytes-long!
+    expiration-seconds: 3600
+    issuer: tomato-live-test
+  payment:
+    webhook-secret: whsec_aiopen_r2_test
+    webhook-tolerance-seconds: 300
+  eval:
+    enabled: true

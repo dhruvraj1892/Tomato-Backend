@@ -1,0 +1,228 @@
+package com.tomato.tomato_backend.rider.service;
+
+import com.tomato.tomato_backend.common.config.AppProperties;
+import com.tomato.tomato_backend.rider.dto.NearbyRider;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import org.springframework.data.geo.Circle;
+import org.springframework.data.geo.Distance;
+import org.springframework.data.geo.GeoResult;
+import org.springframework.data.geo.GeoResults;
+import org.springframework.data.geo.Metrics;
+import org.springframework.data.geo.Point;
+import org.springframework.data.redis.connection.RedisGeoCommands;
+import org.springframework.data.redis.connection.StringRedisConnection;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.stereotype.Component;
+
+@Component
+public class RiderLocationStore {
+
+    public static final String GEO_KEY = "riders:geo";
+    public static final String LAST_SEEN_KEY = "riders:last_seen";
+    public static final String HEARTBEAT_KEY_PREFIX = "rider:heartbeat:";
+    public static final String META_KEY_PREFIX = "rider:meta:";
+
+    /**
+     * Atomically updates Redis GEO, last-seen ZSET, TTL-backed heartbeat key, and meta hash
+     * in a single Redis round-trip so location and presence never drift out of sync.
+     */
+    private static final DefaultRedisScript<Long> UPDATE_LOCATION_SCRIPT = new DefaultRedisScript<>(
+            """
+            local geoKey = KEYS[1]
+            local lastSeenKey = KEYS[2]
+            local heartbeatKey = KEYS[3]
+            local metaKey = KEYS[4]
+
+            local riderId = ARGV[1]
+            local lng = ARGV[2]
+            local lat = ARGV[3]
+            local nowMs = ARGV[4]
+            local heartbeatTtl = tonumber(ARGV[5])
+            local metaTtl = tonumber(ARGV[6])
+
+            redis.call('GEOADD', geoKey, lng, lat, riderId)
+            redis.call('ZADD', lastSeenKey, nowMs, riderId)
+            redis.call('SET', heartbeatKey, nowMs, 'EX', heartbeatTtl)
+            redis.call('HSET', metaKey, 'lat', lat, 'lng', lng, 'ts', nowMs)
+            redis.call('EXPIRE', metaKey, metaTtl)
+            return 1
+            """,
+            Long.class);
+
+    private final StringRedisTemplate redisTemplate;
+    private final int offlineThresholdSeconds;
+    private final Clock clock;
+
+    public RiderLocationStore(
+            StringRedisTemplate redisTemplate,
+            AppProperties properties,
+            Clock clock
+    ) {
+        this.redisTemplate = redisTemplate;
+        int threshold = properties.location() != null ? properties.location().offlineThresholdSeconds() : 60;
+        if (threshold <= 0) {
+            throw new IllegalStateException("app.location.offline-threshold-seconds must be positive.");
+        }
+        this.offlineThresholdSeconds = threshold;
+        this.clock = clock;
+    }
+
+    public int getOfflineThresholdSeconds() {
+        return offlineThresholdSeconds;
+    }
+
+    public Instant recordLocation(UUID riderId, double lat, double lng) {
+        Instant now = clock.instant();
+        long nowMs = now.toEpochMilli();
+        String id = riderId.toString();
+        int metaTtl = offlineThresholdSeconds * 2;
+
+        redisTemplate.execute(
+                UPDATE_LOCATION_SCRIPT,
+                List.of(GEO_KEY, LAST_SEEN_KEY, HEARTBEAT_KEY_PREFIX + id, META_KEY_PREFIX + id),
+                id,
+                Double.toString(lng),
+                Double.toString(lat),
+                Long.toString(nowMs),
+                Integer.toString(offlineThresholdSeconds),
+                Integer.toString(metaTtl));
+        return now;
+    }
+
+    public Optional<Point> getLastLocation(UUID riderId) {
+        List<Point> points = redisTemplate.opsForGeo().position(GEO_KEY, riderId.toString());
+        if (points == null || points.isEmpty() || points.get(0) == null) {
+            return Optional.empty();
+        }
+        return Optional.of(points.get(0));
+    }
+
+    public Optional<Instant> getLastSeenAt(UUID riderId) {
+        Double score = redisTemplate.opsForZSet().score(LAST_SEEN_KEY, riderId.toString());
+        return score != null ? Optional.of(Instant.ofEpochMilli(score.longValue())) : Optional.empty();
+    }
+
+    public boolean isOnline(UUID riderId) {
+        String id = riderId.toString();
+        Double score = redisTemplate.opsForZSet().score(LAST_SEEN_KEY, id);
+        if (score == null) {
+            return false;
+        }
+        long nowMs = clock.instant().toEpochMilli();
+        long thresholdMs = offlineThresholdSeconds * 1000L;
+        if (nowMs - score.longValue() >= thresholdMs) {
+            return false;
+        }
+        return Boolean.TRUE.equals(redisTemplate.hasKey(HEARTBEAT_KEY_PREFIX + id));
+    }
+
+    /**
+     * Queries nearby riders from Redis GEO sorted by ascending distance, filtering out
+     * riders whose heartbeat expired or whose last ping is older than offlineThresholdSeconds.
+     */
+    public List<NearbyRider> findNearbyOnlineRiders(double lat, double lng, double radiusMeters, int limit) {
+        if (radiusMeters <= 0 || limit <= 0) {
+            return List.of();
+        }
+
+        Circle searchArea = new Circle(new Point(lng, lat), new Distance(radiusMeters, Metrics.METERS));
+        RedisGeoCommands.GeoRadiusCommandArgs args = RedisGeoCommands.GeoRadiusCommandArgs.newGeoRadiusArgs()
+                .includeDistance()
+                .includeCoordinates()
+                .sortAscending()
+                .limit(limit);
+
+        GeoResults<RedisGeoCommands.GeoLocation<String>> results =
+                redisTemplate.opsForGeo().radius(GEO_KEY, searchArea, args);
+
+        if (results == null || results.getContent().isEmpty()) {
+            return List.of();
+        }
+
+        List<GeoResult<RedisGeoCommands.GeoLocation<String>>> candidates = results.getContent();
+        List<String> riderIds = candidates.stream()
+                .map(r -> r.getContent().getName())
+                .toList();
+
+        // Pipeline presence checks (last_seen score + heartbeat existence) in one Redis round-trip.
+        List<Object> pipelineResults = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+            StringRedisConnection stringConn = (StringRedisConnection) connection;
+            for (String id : riderIds) {
+                stringConn.zScore(LAST_SEEN_KEY, id);
+                stringConn.exists(HEARTBEAT_KEY_PREFIX + id);
+            }
+            return null;
+        });
+
+        long nowMs = clock.instant().toEpochMilli();
+        long thresholdMs = offlineThresholdSeconds * 1000L;
+        List<NearbyRider> online = new ArrayList<>();
+
+        for (int i = 0; i < candidates.size(); i++) {
+            Object scoreObj = pipelineResults.get(i * 2);
+            Object existsObj = pipelineResults.get(i * 2 + 1);
+
+            if (!(scoreObj instanceof Double score)) {
+                continue;
+            }
+            boolean heartbeatAlive = existsObj instanceof Boolean b ? b
+                    : (existsObj instanceof Long l && l > 0);
+            if (!heartbeatAlive || (nowMs - score.longValue() >= thresholdMs)) {
+                continue;
+            }
+
+            GeoResult<RedisGeoCommands.GeoLocation<String>> entry = candidates.get(i);
+            Point point = entry.getContent().getPoint();
+            double distanceMeters = entry.getDistance() != null ? entry.getDistance().getValue() : 0.0;
+
+            online.add(new NearbyRider(
+                    UUID.fromString(riderIds.get(i)),
+                    point.getY(),
+                    point.getX(),
+                    distanceMeters,
+                    Instant.ofEpochMilli(score.longValue())));
+        }
+
+        return online;
+    }
+
+    /**
+     * Removes riders silent for at least offlineThresholdSeconds from Redis GEO and last_seen ZSET.
+     *
+     * @return UUIDs of evicted riders so callers can sync their DB status to OFFLINE.
+     */
+    public List<UUID> evictOfflineRiders() {
+        long cutoffMs = clock.instant().toEpochMilli() - (offlineThresholdSeconds * 1000L);
+        Set<String> staleIds = redisTemplate.opsForZSet().rangeByScore(LAST_SEEN_KEY, Double.NEGATIVE_INFINITY, cutoffMs);
+        if (staleIds == null || staleIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<UUID> evicted = new ArrayList<>(staleIds.size());
+        byte[] geoKeyBytes = GEO_KEY.getBytes(StandardCharsets.UTF_8);
+        byte[] lastSeenKeyBytes = LAST_SEEN_KEY.getBytes(StandardCharsets.UTF_8);
+
+        redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+            for (String id : staleIds) {
+                byte[] member = id.getBytes(StandardCharsets.UTF_8);
+                connection.zSetCommands().zRem(geoKeyBytes, member);
+                connection.zSetCommands().zRem(lastSeenKeyBytes, member);
+                connection.keyCommands().del((HEARTBEAT_KEY_PREFIX + id).getBytes(StandardCharsets.UTF_8));
+                evicted.add(UUID.fromString(id));
+            }
+            return null;
+        });
+
+        return evicted;
+    }
+}
