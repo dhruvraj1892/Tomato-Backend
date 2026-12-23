@@ -31,6 +31,7 @@ public class RiderLocationStore {
     public static final String LAST_SEEN_KEY = "riders:last_seen";
     public static final String HEARTBEAT_KEY_PREFIX = "rider:heartbeat:";
     public static final String META_KEY_PREFIX = "rider:meta:";
+    private static final double METERS_PER_KILOMETER = 1_000.0;
 
     /**
      * Atomically updates Redis GEO, last-seen ZSET, TTL-backed heartbeat key, and meta hash
@@ -135,7 +136,7 @@ public class RiderLocationStore {
             return List.of();
         }
 
-        Circle searchArea = new Circle(new Point(lng, lat), new Distance(radiusMeters, Metrics.METERS));
+        Circle searchArea = new Circle(new Point(lng, lat), redisRadius(radiusMeters));
         RedisGeoCommands.GeoRadiusCommandArgs args = RedisGeoCommands.GeoRadiusCommandArgs.newGeoRadiusArgs()
                 .includeDistance()
                 .includeCoordinates()
@@ -183,7 +184,7 @@ public class RiderLocationStore {
 
             GeoResult<RedisGeoCommands.GeoLocation<String>> entry = candidates.get(i);
             Point point = entry.getContent().getPoint();
-            double distanceMeters = entry.getDistance() != null ? entry.getDistance().getValue() : 0.0;
+            double distanceMeters = entry.getDistance() != null ? redisDistanceInMeters(entry.getDistance()) : 0.0;
 
             online.add(new NearbyRider(
                     UUID.fromString(riderIds.get(i)),
@@ -194,6 +195,19 @@ public class RiderLocationStore {
         }
 
         return online;
+    }
+
+    /**
+     * Spring Data Commons 4.2 supports kilometres, miles, and neutral distance metrics,
+     * but not metres. Redis receives the radius in kilometres and returns distances in the
+     * selected metric; this application retains metres at its public boundary.
+     */
+    static Distance redisRadius(double meters) {
+        return new Distance(meters / METERS_PER_KILOMETER, Metrics.KILOMETERS);
+    }
+
+    static double redisDistanceInMeters(Distance redisDistance) {
+        return redisDistance.in(Metrics.KILOMETERS).getValue() * METERS_PER_KILOMETER;
     }
 
     /**
