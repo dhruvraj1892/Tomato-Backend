@@ -9,6 +9,7 @@ import com.tomato.tomato_backend.order.entity.PaymentStatus;
 import com.tomato.tomato_backend.order.repository.OrderRepository;
 import com.tomato.tomato_backend.order.repository.OrderStatusHistoryRepository;
 import com.tomato.tomato_backend.order.service.OrderStateMachine;
+import com.tomato.tomato_backend.tracking.OrderStatusChangedEvent;
 import com.tomato.tomato_backend.payment.dto.PaymentWebhookPayload;
 import com.tomato.tomato_backend.payment.dto.PaymentWebhookResponse;
 import com.tomato.tomato_backend.payment.entity.PaymentEventStatus;
@@ -18,6 +19,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 import tools.jackson.core.JacksonException;
@@ -35,6 +37,7 @@ public class PaymentWebhookService {
     private final OrderStateMachine stateMachine;
     private final JsonMapper jsonMapper;
     private final Clock clock;
+    private final ApplicationEventPublisher eventPublisher;
 
     public PaymentWebhookService(
             WebhookSignatureVerifier signatureVerifier,
@@ -43,7 +46,8 @@ public class PaymentWebhookService {
             OrderStatusHistoryRepository historyRepository,
             OrderStateMachine stateMachine,
             JsonMapper jsonMapper,
-            Clock clock
+            Clock clock,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.signatureVerifier = signatureVerifier;
         this.paymentEventRepository = paymentEventRepository;
@@ -52,6 +56,7 @@ public class PaymentWebhookService {
         this.stateMachine = stateMachine;
         this.jsonMapper = jsonMapper;
         this.clock = clock;
+        this.eventPublisher = eventPublisher;
     }
 
     /**
@@ -152,6 +157,8 @@ public class PaymentWebhookService {
                 null,
                 "Payment succeeded (event: " + eventId + ")",
                 now));
+
+        eventPublisher.publishEvent(new OrderStatusChangedEvent(order.getId(), now));
 
         return new PaymentWebhookResponse(true, "processed", eventId, order.getId());
     }

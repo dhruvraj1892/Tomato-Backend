@@ -5,6 +5,7 @@ import com.tomato.tomato_backend.order.dto.CreateOrderRequest;
 import com.tomato.tomato_backend.order.dto.OrderResponse;
 import com.tomato.tomato_backend.order.dto.UpdateOrderStatusRequest;
 import com.tomato.tomato_backend.order.service.OrderService;
+import com.tomato.tomato_backend.tracking.OrderTrackingService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -19,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
 @RequestMapping("/api/orders")
@@ -26,9 +28,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class OrderController {
 
     private final OrderService orderService;
+    private final OrderTrackingService orderTrackingService;
 
-    public OrderController(OrderService orderService) {
+    public OrderController(OrderService orderService, OrderTrackingService orderTrackingService) {
         this.orderService = orderService;
+        this.orderTrackingService = orderTrackingService;
     }
 
     @PostMapping
@@ -59,5 +63,16 @@ public class OrderController {
             @PathVariable("id") UUID orderId
     ) {
         return ResponseEntity.ok(orderService.getOrder(principal, orderId));
+    }
+
+    @GetMapping(value = "/{id}/track", produces = "text/event-stream")
+    @Operation(summary = "Track an order live over SSE",
+            description = "Streams tracking, order-status, rider-assigned, rider-location, and heartbeat events. "
+                    + "ETA is null until rider location data is available.")
+    public SseEmitter trackOrder(
+            @AuthenticationPrincipal AuthPrincipal principal,
+            @PathVariable("id") UUID orderId
+    ) {
+        return orderTrackingService.track(principal, orderId);
     }
 }

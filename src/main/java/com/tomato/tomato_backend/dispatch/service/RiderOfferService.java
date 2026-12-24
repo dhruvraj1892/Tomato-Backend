@@ -13,10 +13,12 @@ import com.tomato.tomato_backend.order.entity.OrderStatus;
 import com.tomato.tomato_backend.order.repository.OrderRepository;
 import com.tomato.tomato_backend.rider.entity.Rider;
 import com.tomato.tomato_backend.rider.repository.RiderRepository;
+import com.tomato.tomato_backend.tracking.OrderRiderAssignedEvent;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -27,19 +29,22 @@ public class RiderOfferService {
     private final DispatchOfferRepository offerRepository;
     private final DispatchService dispatchService;
     private final Clock clock;
+    private final ApplicationEventPublisher eventPublisher;
 
     public RiderOfferService(
             RiderRepository riderRepository,
             OrderRepository orderRepository,
             DispatchOfferRepository offerRepository,
             DispatchService dispatchService,
-            Clock clock
+            Clock clock,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.riderRepository = riderRepository;
         this.orderRepository = orderRepository;
         this.offerRepository = offerRepository;
         this.dispatchService = dispatchService;
         this.clock = clock;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional(readOnly = true)
@@ -94,6 +99,7 @@ public class RiderOfferService {
         rider.incrementActiveOrders();
         order.assignRider(rider);
         offer.accept(now);
+        eventPublisher.publishEvent(new OrderRiderAssignedEvent(order.getId(), rider.getId(), now));
     }
 
     private void assertCanActForRider(AuthPrincipal principal, UUID riderId) {

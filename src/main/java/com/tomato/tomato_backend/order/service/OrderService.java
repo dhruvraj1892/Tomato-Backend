@@ -21,6 +21,7 @@ import com.tomato.tomato_backend.restaurant.entity.Restaurant;
 import com.tomato.tomato_backend.restaurant.repository.RestaurantRepository;
 import com.tomato.tomato_backend.rider.entity.Rider;
 import com.tomato.tomato_backend.rider.repository.RiderRepository;
+import com.tomato.tomato_backend.tracking.OrderStatusChangedEvent;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
@@ -28,6 +29,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -52,6 +54,7 @@ public class OrderService {
     private final JsonMapper jsonMapper;
     private final Clock clock;
     private final TransactionTemplate txTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
     public OrderService(
             OrderRepository orderRepository,
@@ -64,7 +67,8 @@ public class OrderService {
             IdempotencyService idempotencyService,
             JsonMapper jsonMapper,
             Clock clock,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.orderRepository = orderRepository;
         this.historyRepository = historyRepository;
@@ -77,6 +81,7 @@ public class OrderService {
         this.jsonMapper = jsonMapper;
         this.clock = clock;
         this.txTemplate = new TransactionTemplate(transactionManager);
+        this.eventPublisher = eventPublisher;
     }
 
     /**
@@ -250,6 +255,8 @@ public class OrderService {
                 riderToRelease.decrementActiveOrders();
             }
         }
+
+        eventPublisher.publishEvent(new OrderStatusChangedEvent(order.getId(), now));
 
         return OrderResponse.from(order);
     }

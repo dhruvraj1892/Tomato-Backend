@@ -7,6 +7,7 @@ import com.tomato.tomato_backend.rider.dto.LocationUpdateResponse;
 import com.tomato.tomato_backend.rider.dto.UpdateLocationRequest;
 import com.tomato.tomato_backend.rider.entity.Rider;
 import com.tomato.tomato_backend.rider.repository.RiderRepository;
+import com.tomato.tomato_backend.tracking.RiderLocationChangedEvent;
 import jakarta.persistence.EntityManager;
 import java.time.Clock;
 import java.time.Instant;
@@ -14,6 +15,7 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -27,17 +29,20 @@ public class RiderLocationService {
     private final RiderLocationStore locationStore;
     private final EntityManager entityManager;
     private final Clock clock;
+    private final ApplicationEventPublisher eventPublisher;
 
     public RiderLocationService(
             RiderRepository riderRepository,
             RiderLocationStore locationStore,
             EntityManager entityManager,
-            Clock clock
+            Clock clock,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.riderRepository = riderRepository;
         this.locationStore = locationStore;
         this.entityManager = entityManager;
         this.clock = clock;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional
@@ -104,6 +109,9 @@ public class RiderLocationService {
                             riderId,
                             version,
                             ex);
+                } finally {
+                    // Tracking is driven from the durable committed update, not Redis success.
+                    eventPublisher.publishEvent(new RiderLocationChangedEvent(riderId, lat, lng, recordedAt));
                 }
             }
         });
