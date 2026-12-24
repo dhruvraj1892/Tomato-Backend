@@ -18,7 +18,6 @@ import org.springframework.data.geo.GeoResults;
 import org.springframework.data.geo.Metrics;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.connection.RedisGeoCommands;
-import org.springframework.data.redis.connection.StringRedisConnection;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -183,10 +182,9 @@ public class RiderLocationStore {
 
         // Pipeline presence checks (last_seen score + heartbeat existence) in one Redis round-trip.
         List<Object> pipelineResults = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
-            StringRedisConnection stringConn = (StringRedisConnection) connection;
             for (String id : riderIds) {
-                stringConn.zScore(LAST_SEEN_KEY, id);
-                stringConn.exists(HEARTBEAT_KEY_PREFIX + id);
+                connection.zScore(LAST_SEEN_KEY.getBytes(StandardCharsets.UTF_8), id.getBytes(StandardCharsets.UTF_8));
+                connection.exists((HEARTBEAT_KEY_PREFIX + id).getBytes(StandardCharsets.UTF_8));
             }
             return null;
         });

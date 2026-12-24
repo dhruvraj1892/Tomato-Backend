@@ -211,4 +211,23 @@
 		</plugins>
 	</build>
 
+	<!--
+		JDK 21 on Windows prefers Unix-domain sockets for the internal selector wake-up pipe.
+		That transport is unavailable in some Windows sandboxed runners, including Docker-backed
+		Testcontainers runs. Force the JDK's existing TCP fallback only for Windows test JVMs.
+	-->
+	<profiles>
+		<profile>
+			<id>windows-test-selector-compatibility</id>
+			<activation>
+				<os>
+					<family>Windows</family>
+				</os>
+			</activation>
+			<properties>
+				<argLine>-Djdk.net.unixdomain.tmpdir=NUL</argLine>
+			</properties>
+		</profile>
+	</profiles>
+
 </project>
