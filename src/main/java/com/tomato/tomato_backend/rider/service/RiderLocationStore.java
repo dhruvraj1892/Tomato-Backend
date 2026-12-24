@@ -31,11 +31,16 @@ public class RiderLocationStore {
     public static final String LAST_SEEN_KEY = "riders:last_seen";
     public static final String HEARTBEAT_KEY_PREFIX = "rider:heartbeat:";
     public static final String META_KEY_PREFIX = "rider:meta:";
+    /**
+     * Monotonic write token copied from Rider.version. Stored without a TTL so a delayed
+     * afterCommit cannot resurrect a rider after metadata (120s) expires or after eviction.
+     */
+    public static final String VERSION_KEY_PREFIX = "rider:locver:";
     private static final double METERS_PER_KILOMETER = 1_000.0;
 
     /**
-     * Atomically updates Redis GEO, last-seen ZSET, TTL-backed heartbeat key, and meta hash
-     * in a single Redis round-trip so location and presence never drift out of sync.
+     * Atomically projects a committed PostgreSQL rider location into Redis. The independent
+     * version key is compared before GEO, last-seen, heartbeat, or metadata are touched.
      */
     private static final DefaultRedisScript<Long> UPDATE_LOCATION_SCRIPT = new DefaultRedisScript<>(
             """
@@ -43,6 +48,7 @@ public class RiderLocationStore {
             local lastSeenKey = KEYS[2]
             local heartbeatKey = KEYS[3]
             local metaKey = KEYS[4]
+            local versionKey = KEYS[5]
 
             local riderId = ARGV[1]
             local lng = ARGV[2]
@@ -50,12 +56,23 @@ public class RiderLocationStore {
             local nowMs = ARGV[4]
             local heartbeatTtl = tonumber(ARGV[5])
             local metaTtl = tonumber(ARGV[6])
+            local incomingVersion = tonumber(ARGV[7])
+
+            local stored = redis.call('GET', versionKey)
+            local currentVersion = 0
+            if stored then
+              currentVersion = tonumber(stored) or 0
+            end
+            if incomingVersion <= currentVersion then
+              return 0
+            end
 
             redis.call('GEOADD', geoKey, lng, lat, riderId)
             redis.call('ZADD', lastSeenKey, nowMs, riderId)
             redis.call('SET', heartbeatKey, nowMs, 'EX', heartbeatTtl)
             redis.call('HSET', metaKey, 'lat', lat, 'lng', lng, 'ts', nowMs)
             redis.call('EXPIRE', metaKey, metaTtl)
+            redis.call('SET', versionKey, incomingVersion)
             return 1
             """,
             Long.class);
@@ -82,22 +99,31 @@ public class RiderLocationStore {
         return offlineThresholdSeconds;
     }
 
-    public Instant recordLocation(UUID riderId, double lat, double lng) {
-        Instant now = clock.instant();
-        long nowMs = now.toEpochMilli();
+    /**
+     * @return {@code true} if this version was accepted and Redis presence was updated;
+     *         {@code false} if a newer or equal version was already stored.
+     */
+    public boolean recordLocation(UUID riderId, double lat, double lng, Instant recordedAt, long version) {
+        long nowMs = recordedAt.toEpochMilli();
         String id = riderId.toString();
         int metaTtl = offlineThresholdSeconds * 2;
 
-        redisTemplate.execute(
+        Long accepted = redisTemplate.execute(
                 UPDATE_LOCATION_SCRIPT,
-                List.of(GEO_KEY, LAST_SEEN_KEY, HEARTBEAT_KEY_PREFIX + id, META_KEY_PREFIX + id),
+                List.of(
+                        GEO_KEY,
+                        LAST_SEEN_KEY,
+                        HEARTBEAT_KEY_PREFIX + id,
+                        META_KEY_PREFIX + id,
+                        VERSION_KEY_PREFIX + id),
                 id,
                 Double.toString(lng),
                 Double.toString(lat),
                 Long.toString(nowMs),
                 Integer.toString(offlineThresholdSeconds),
-                Integer.toString(metaTtl));
-        return now;
+                Integer.toString(metaTtl),
+                Long.toString(version));
+        return accepted != null && accepted == 1L;
     }
 
     public Optional<Point> getLastLocation(UUID riderId) {
@@ -211,7 +237,9 @@ public class RiderLocationStore {
     }
 
     /**
-     * Removes riders silent for at least offlineThresholdSeconds from Redis GEO and last_seen ZSET.
+     * Removes riders silent for at least offlineThresholdSeconds from Redis GEO, last_seen,
+     * heartbeat, and metadata. The version key is intentionally left in place so a delayed
+     * afterCommit with a stale JPA version cannot re-insert GEO coordinates after eviction.
      *
      * @return UUIDs of evicted riders so callers can sync their DB status to OFFLINE.
      */
@@ -232,6 +260,7 @@ public class RiderLocationStore {
                 connection.zSetCommands().zRem(geoKeyBytes, member);
                 connection.zSetCommands().zRem(lastSeenKeyBytes, member);
                 connection.keyCommands().del((HEARTBEAT_KEY_PREFIX + id).getBytes(StandardCharsets.UTF_8));
+                connection.keyCommands().del((META_KEY_PREFIX + id).getBytes(StandardCharsets.UTF_8));
                 evicted.add(UUID.fromString(id));
             }
             return null;
