@@ -61,6 +61,16 @@ public class OrderTrackingService {
         return hub.subscribe(stateFor(order, clock.instant()));
     }
 
+    /** Returns the same current, calculated tracking data used to initialize an SSE stream. */
+    public TrackingUpdate getCurrentTracking(AuthPrincipal principal, UUID orderId) {
+        Order order = orderRepository.findWithDetailsById(orderId)
+                .orElseThrow(() -> ApiException.notFound("Order not found"));
+        if (!canTrack(principal, order)) {
+            throw ApiException.forbidden("You do not have permission to track this order");
+        }
+        return TrackingUpdate.from(stateFor(order, clock.instant()));
+    }
+
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onOrderStatusChanged(OrderStatusChangedEvent event) {
         publishCurrentOrder(event.orderId(), "order-status", event.occurredAt());
