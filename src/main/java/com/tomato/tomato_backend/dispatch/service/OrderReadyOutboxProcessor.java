@@ -14,7 +14,11 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Polls the existing transactional outbox; duplicate delivery is harmless in DispatchService. */
+/**
+ * Polls the transactional outbox on the existing dispatch retry interval.
+ * An ORDER_READY event stays pending when the order is still waiting for an eligible rider,
+ * so a later poll can offer it. Duplicate delivery stays safe in DispatchService.
+ */
 @Service
 @ConditionalOnProperty(name = "app.dispatch.enabled", havingValue = "true", matchIfMissing = true)
 public class OrderReadyOutboxProcessor {
@@ -53,9 +57,12 @@ public class OrderReadyOutboxProcessor {
         if (event == null || event.getStatus() != OutboxStatus.PENDING) {
             return;
         }
+        DispatchService.DispatchOutcome outcome = DispatchService.DispatchOutcome.COMPLETE;
         if (OrderService.OUTBOX_EVENT_ORDER_READY.equals(event.getEventType())) {
-            dispatchService.dispatchOrder(event.getAggregateId());
+            outcome = dispatchService.dispatchOrder(event.getAggregateId());
         }
-        event.markPublished(clock.instant());
+        if (outcome != DispatchService.DispatchOutcome.RETRY_LATER) {
+            event.markPublished(clock.instant());
+        }
     }
 }

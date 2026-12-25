@@ -8,6 +8,8 @@ spring:
 app:
   dispatch:
     enabled: false
+  location:
+    cleanup-enabled: false
   jwt:
     secret: test-only-jwt-secret-key-must-be-at-least-32-bytes-long!
     expiration-seconds: 3600

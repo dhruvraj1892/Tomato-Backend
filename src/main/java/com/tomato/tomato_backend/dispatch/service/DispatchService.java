@@ -6,7 +6,11 @@ import com.tomato.tomato_backend.dispatch.entity.DispatchOfferStatus;
 import com.tomato.tomato_backend.dispatch.repository.DispatchOfferRepository;
 import com.tomato.tomato_backend.order.entity.Order;
 import com.tomato.tomato_backend.order.entity.OrderStatus;
+import com.tomato.tomato_backend.order.entity.OutboxEvent;
+import com.tomato.tomato_backend.order.entity.OutboxStatus;
 import com.tomato.tomato_backend.order.repository.OrderRepository;
+import com.tomato.tomato_backend.order.repository.OutboxEventRepository;
+import com.tomato.tomato_backend.order.service.OrderService;
 import com.tomato.tomato_backend.rider.dto.NearbyRider;
 import com.tomato.tomato_backend.rider.entity.Rider;
 import com.tomato.tomato_backend.rider.entity.RiderStatus;
@@ -29,6 +33,7 @@ public class DispatchService {
     private final OrderRepository orderRepository;
     private final RiderRepository riderRepository;
     private final DispatchOfferRepository offerRepository;
+    private final OutboxEventRepository outboxEventRepository;
     private final RiderLocationStore locationStore;
     private final AppProperties properties;
     private final Clock clock;
@@ -37,6 +42,7 @@ public class DispatchService {
             OrderRepository orderRepository,
             RiderRepository riderRepository,
             DispatchOfferRepository offerRepository,
+            OutboxEventRepository outboxEventRepository,
             RiderLocationStore locationStore,
             AppProperties properties,
             Clock clock
@@ -44,31 +50,38 @@ public class DispatchService {
         this.orderRepository = orderRepository;
         this.riderRepository = riderRepository;
         this.offerRepository = offerRepository;
+        this.outboxEventRepository = outboxEventRepository;
         this.locationStore = locationStore;
         this.properties = properties;
         this.clock = clock;
     }
 
-    /** Creates at most one active offer for a READY, unassigned order. Safe for duplicate events. */
+    /**
+     * Creates at most one active offer for a READY, unassigned order.
+     * Only {@link DispatchOutcome#RETRY_LATER} means the caller should try again later.
+     * An ineligible order, an existing offer, or exhausted attempts are {@link DispatchOutcome#COMPLETE}
+     * even though no new offer was saved.
+     */
     @Transactional
-    public void dispatchOrder(UUID orderId) {
+    public DispatchOutcome dispatchOrder(UUID orderId) {
         Order order = orderRepository.findByIdForUpdate(orderId).orElse(null);
         if (order == null || order.getStatus() != OrderStatus.READY || order.getRider() != null) {
-            return;
+            return DispatchOutcome.COMPLETE;
         }
         if (offerRepository.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING).isPresent()) {
-            return;
+            return DispatchOutcome.COMPLETE;
         }
 
         int attempt = Math.toIntExact(offerRepository.countByOrderId(orderId)) + 1;
         if (attempt > properties.dispatch().maxRetries()) {
-            return;
+            return DispatchOutcome.COMPLETE;
         }
 
         Set<UUID> previouslyOffered = new HashSet<>(offerRepository.findOfferedRiderIds(orderId));
         NearbyRider candidate = findEligibleRider(order, previouslyOffered);
         if (candidate == null) {
-            return;
+            ensureRetryableOutboxEvent(orderId);
+            return DispatchOutcome.RETRY_LATER;
         }
 
         Instant now = clock.instant();
@@ -80,6 +93,14 @@ public class DispatchService {
                 candidate.distanceMeters(),
                 now,
                 now.plusSeconds(properties.dispatch().offerTimeoutSeconds())));
+        return DispatchOutcome.OFFER_CREATED;
+    }
+
+    /** Distinguishes "try again" from "this attempt is finished" without treating a missing offer as success. */
+    public enum DispatchOutcome {
+        OFFER_CREATED,
+        RETRY_LATER,
+        COMPLETE
     }
 
     private NearbyRider findEligibleRider(Order order, Set<UUID> previouslyOffered) {
@@ -100,5 +121,24 @@ public class DispatchService {
             }
         }
         return null;
+    }
+
+    /**
+     * Keeps a single pending ORDER_READY row so the existing outbox poll can try again
+     * after {@code app.dispatch.retry-delay-seconds}. No-op when one is already pending,
+     * which is the first-dispatch case; inserts one after an offer expired with no successor.
+     */
+    private void ensureRetryableOutboxEvent(UUID orderId) {
+        if (outboxEventRepository.existsByAggregateIdAndEventTypeAndStatus(
+                orderId, OrderService.OUTBOX_EVENT_ORDER_READY, OutboxStatus.PENDING)) {
+            return;
+        }
+        outboxEventRepository.save(new OutboxEvent(
+                UUID.randomUUID(),
+                "ORDER",
+                orderId,
+                OrderService.OUTBOX_EVENT_ORDER_READY,
+                "{}",
+                clock.instant()));
     }
 }

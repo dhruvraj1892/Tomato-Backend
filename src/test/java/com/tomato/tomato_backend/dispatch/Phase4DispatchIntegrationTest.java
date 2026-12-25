@@ -145,6 +145,112 @@ class Phase4DispatchIntegrationTest {
         DispatchOffer retry = offers.findByOrderIdAndStatus(fixture.orders[0].getId(), DispatchOfferStatus.PENDING).orElseThrow();
         assertThat(retry.getRiderId()).isEqualTo(fixture.riders[1].getId());
         assertThat(retry.getAttemptNumber()).isEqualTo(2);
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).isEmpty();
+    }
+
+    @Test
+    void noEligibleRiderKeepsTheReadyEventPendingUntilARiderAppears() {
+        Fixture fixture = fixture(0, 1);
+        UUID orderId = fixture.orders[0].getId();
+        OutboxEvent event = readyEvent(orderId, Instant.now());
+
+        orderReadyOutboxProcessor.process(event.getId());
+
+        assertThat(offers.countByOrderId(orderId)).isZero();
+        assertThat(outboxEvents.findById(event.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PENDING);
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).hasSize(1);
+
+        Rider rider = addOnlineRider(12.9716, 77.5946);
+        orderReadyOutboxProcessor.publishPendingOrderReadyEvents();
+
+        DispatchOffer offer = offers.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING).orElseThrow();
+        assertThat(offer.getRiderId()).isEqualTo(rider.getId());
+        assertThat(outboxEvents.findById(event.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+        assertThat(offers.countByOrderId(orderId)).isEqualTo(1);
+    }
+
+    @Test
+    void duplicateReadyEventsDoNotCreateDuplicateOffersWhileWaitingForARider() {
+        Fixture fixture = fixture(0, 1);
+        UUID orderId = fixture.orders[0].getId();
+        OutboxEvent first = readyEvent(orderId, Instant.now());
+        OutboxEvent second = readyEvent(orderId, Instant.now().plusMillis(1));
+
+        orderReadyOutboxProcessor.process(first.getId());
+        orderReadyOutboxProcessor.process(second.getId());
+
+        assertThat(offers.countByOrderId(orderId)).isZero();
+        assertThat(outboxEvents.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PENDING);
+        assertThat(outboxEvents.findById(second.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PENDING);
+
+        Rider rider = addOnlineRider(12.9716, 77.5946);
+        orderReadyOutboxProcessor.publishPendingOrderReadyEvents();
+
+        assertThat(offers.countByOrderId(orderId)).isEqualTo(1);
+        assertThat(offers.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING).orElseThrow().getRiderId())
+                .isEqualTo(rider.getId());
+        assertThat(outboxEvents.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+        assertThat(outboxEvents.findById(second.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+    }
+
+    @Test
+    void cancelledOrderIsPublishedOnceAndNotRetried() {
+        Fixture fixture = fixture(1, 1);
+        UUID orderId = fixture.orders[0].getId();
+        Order order = orders.findById(orderId).orElseThrow();
+        order.applyTransition(OrderStatus.CANCELLED, Instant.now());
+        orders.saveAndFlush(order);
+        OutboxEvent event = readyEvent(orderId, Instant.now());
+
+        orderReadyOutboxProcessor.process(event.getId());
+        orderReadyOutboxProcessor.publishPendingOrderReadyEvents();
+
+        assertThat(outboxEvents.findById(event.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).isEmpty();
+        assertThat(offers.countByOrderId(orderId)).isZero();
+    }
+
+    @Test
+    void alreadyAssignedOrderIsNotRetried() {
+        Fixture fixture = fixture(1, 1);
+        UUID orderId = fixture.orders[0].getId();
+        jdbc.update("UPDATE orders SET rider_id = ? WHERE id = ?", fixture.riders[0].getId(), orderId);
+        OutboxEvent event = readyEvent(orderId, Instant.now());
+
+        orderReadyOutboxProcessor.process(event.getId());
+        orderReadyOutboxProcessor.publishPendingOrderReadyEvents();
+
+        assertThat(outboxEvents.findById(event.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).isEmpty();
+        assertThat(offers.countByOrderId(orderId)).isZero();
+    }
+
+    @Test
+    void expiredOfferWithNoSuccessorIsRetriedWhenAnotherRiderComesOnline() throws Exception {
+        Fixture fixture = fixture(1, 1);
+        UUID orderId = fixture.orders[0].getId();
+        DispatchOffer expired = offers.saveAndFlush(new DispatchOffer(UUID.randomUUID(), orderId, fixture.riders[0].getId(),
+                1, 10, Instant.now().minusSeconds(31), Instant.now().minusSeconds(1)));
+
+        expiryProcessor.expireAndRetry(expired.getId());
+
+        assertThat(offers.findById(expired.getId()).orElseThrow().getStatus()).isEqualTo(DispatchOfferStatus.EXPIRED);
+        assertThat(offers.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING)).isEmpty();
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).hasSize(1);
+
+        mockMvc.perform(post("/api/riders/" + fixture.riders[0].getId() + "/offers/" + expired.getId() + "/accept")
+                        .header("Authorization", bearer(fixture.riders[0])))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("OFFER_NOT_AVAILABLE"));
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).hasSize(1);
+
+        Rider replacement = addOnlineRider(12.9720, 77.5950);
+        orderReadyOutboxProcessor.publishPendingOrderReadyEvents();
+
+        DispatchOffer retry = offers.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING).orElseThrow();
+        assertThat(retry.getRiderId()).isEqualTo(replacement.getId());
+        assertThat(offers.countByOrderId(orderId)).isEqualTo(2);
+        assertThat(outboxEvents.findTop100ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)).isEmpty();
     }
 
     @Test
@@ -218,6 +324,21 @@ class Phase4DispatchIntegrationTest {
         assertThat(offers.findByOrderIdAndStatus(fixture.orders[0].getId(), DispatchOfferStatus.PENDING)).isPresent();
         assertThat(outboxEvents.findById(first.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
         assertThat(outboxEvents.findById(second.getId()).orElseThrow().getStatus()).isEqualTo(OutboxStatus.PUBLISHED);
+    }
+
+    private OutboxEvent readyEvent(UUID orderId, Instant createdAt) {
+        return outboxEvents.save(new OutboxEvent(
+                UUID.randomUUID(), "ORDER", orderId, OrderService.OUTBOX_EVENT_ORDER_READY, "{}", createdAt));
+    }
+
+    private Rider addOnlineRider(double lat, double lng) {
+        Instant now = Instant.now();
+        User user = users.save(new User(UUID.randomUUID(), UUID.randomUUID() + "@rider.test", "h", Role.RIDER, now));
+        Rider rider = new Rider(UUID.randomUUID(), user, 2, now);
+        rider.updateLocation(lat, lng, now);
+        rider = riders.save(rider);
+        locations.recordLocation(rider.getId(), lat, lng, now, 1);
+        return rider;
     }
 
     private Fixture fixture(int riderCount, int capacity) {

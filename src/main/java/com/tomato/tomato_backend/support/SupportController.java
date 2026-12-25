@@ -27,8 +27,9 @@ public class SupportController {
         this.supportChatService = supportChatService;
     }
 
-    @PostMapping("/chat")
-    @Operation(summary = "Ask a grounded question about an order")
+    @PostMapping({"/chat", "/ask"})
+    @Operation(summary = "Ask a grounded question about an order",
+            description = "Available at both /api/support/chat and /api/support/ask for spec compatibility.")
     public ResponseEntity<SupportChatResponse> chat(
             @AuthenticationPrincipal AuthPrincipal principal,
             @Valid @RequestBody SupportChatRequest request

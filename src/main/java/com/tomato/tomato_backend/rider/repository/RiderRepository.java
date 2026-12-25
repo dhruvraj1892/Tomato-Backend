@@ -2,6 +2,7 @@ package com.tomato.tomato_backend.rider.repository;
 
 import com.tomato.tomato_backend.rider.entity.Rider;
 import jakarta.persistence.LockModeType;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.UUID;
@@ -25,4 +26,9 @@ public interface RiderRepository extends JpaRepository<Rider, UUID> {
     @Modifying
     @Query("UPDATE Rider r SET r.status = 'OFFLINE' WHERE r.id IN :ids AND r.status = 'ONLINE'")
     int markOfflineByIds(@Param("ids") Collection<UUID> ids);
+
+    @Modifying
+    @Query("UPDATE Rider r SET r.status = 'OFFLINE' "
+            + "WHERE r.id IN :ids AND r.status = 'ONLINE' AND r.lastSeenAt <= :cutoff")
+    int markOfflineIfStaleByIds(@Param("ids") Collection<UUID> ids, @Param("cutoff") Instant cutoff);
 }

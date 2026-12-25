@@ -119,4 +119,29 @@ class SupportControllerSecurityTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("FORBIDDEN"));
     }
+
+    @Test
+    void askAliasMatchesChatEndpointSecurityAndContract() throws Exception {
+        UUID orderId = UUID.randomUUID();
+        mockMvc.perform(post("/api/support/ask")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"order_id\":\"%s\",\"question\":\"Where is my order?\"}".formatted(orderId)))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+
+        org.mockito.Mockito.when(supportChatService.chat(any(), any())).thenReturn(new SupportChatResponse(
+                orderId, "Your order is PLACED.", SupportIntent.ORDER_LOCATION,
+                new DelayClassificationResult(orderId, DelayClassification.NO_DELAY, DelayConfidence.LOW,
+                        "No delay.", Instant.now()),
+                SupportChatResponse.AnswerSource.GROUNDED_FALLBACK, Instant.now()));
+
+        mockMvc.perform(post("/api/support/ask")
+                        .header("Authorization", "Bearer " + jwt.generateToken(
+                                UUID.randomUUID(), "customer@test", Role.CUSTOMER))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"order_id\":\"%s\",\"question\":\"Where is my order?\"}".formatted(orderId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.order_id").value(orderId.toString()))
+                .andExpect(jsonPath("$.intent").value("ORDER_LOCATION"));
+    }
 }

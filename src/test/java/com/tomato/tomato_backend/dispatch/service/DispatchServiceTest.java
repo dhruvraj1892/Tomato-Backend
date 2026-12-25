@@ -2,6 +2,8 @@ package com.tomato.tomato_backend.dispatch.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.lenient;
@@ -16,7 +18,10 @@ import com.tomato.tomato_backend.dispatch.entity.DispatchOfferStatus;
 import com.tomato.tomato_backend.dispatch.repository.DispatchOfferRepository;
 import com.tomato.tomato_backend.order.entity.Order;
 import com.tomato.tomato_backend.order.entity.OrderStatus;
+import com.tomato.tomato_backend.order.entity.OutboxStatus;
 import com.tomato.tomato_backend.order.repository.OrderRepository;
+import com.tomato.tomato_backend.order.repository.OutboxEventRepository;
+import com.tomato.tomato_backend.order.service.OrderService;
 import com.tomato.tomato_backend.restaurant.entity.Restaurant;
 import com.tomato.tomato_backend.rider.dto.NearbyRider;
 import com.tomato.tomato_backend.rider.entity.Rider;
@@ -42,6 +47,7 @@ class DispatchServiceTest {
     @Mock private OrderRepository orderRepository;
     @Mock private RiderRepository riderRepository;
     @Mock private DispatchOfferRepository offerRepository;
+    @Mock private OutboxEventRepository outboxEventRepository;
     @Mock private RiderLocationStore locationStore;
 
     private DispatchService service;
@@ -52,8 +58,8 @@ class DispatchServiceTest {
     @BeforeEach
     void setUp() {
         now = Instant.parse("2026-12-24T12:00:00Z");
-        service = new DispatchService(orderRepository, riderRepository, offerRepository, locationStore, properties(),
-                Clock.fixed(now, ZoneOffset.UTC));
+        service = new DispatchService(orderRepository, riderRepository, offerRepository, outboxEventRepository,
+                locationStore, properties(), Clock.fixed(now, ZoneOffset.UTC));
         User customer = new User(UUID.randomUUID(), "customer@test", "hash", Role.CUSTOMER, now);
         User owner = new User(UUID.randomUUID(), "restaurant@test", "hash", Role.RESTAURANT, now);
         Restaurant restaurant = new Restaurant(UUID.randomUUID(), owner, "Restaurant", 12.9716, 77.5946, 15, true, now);
@@ -62,7 +68,8 @@ class DispatchServiceTest {
         order.markPaymentSucceeded(now);
         order.applyTransition(OrderStatus.READY, now);
         when(orderRepository.findByIdForUpdate(orderId)).thenReturn(Optional.of(order));
-        when(offerRepository.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING)).thenReturn(Optional.empty());
+        lenient().when(offerRepository.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING))
+                .thenReturn(Optional.empty());
         lenient().when(offerRepository.countByOrderId(orderId)).thenReturn(0L);
         lenient().when(offerRepository.findOfferedRiderIds(orderId)).thenReturn(List.of());
     }
@@ -78,7 +85,7 @@ class DispatchServiceTest {
                         new NearbyRider(farId, 12.980, 77.600, 800.0, now)));
         when(riderRepository.findById(nearId)).thenReturn(Optional.of(near));
 
-        service.dispatchOrder(orderId);
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.OFFER_CREATED);
 
         ArgumentCaptor<DispatchOffer> offer = ArgumentCaptor.forClass(DispatchOffer.class);
         verify(offerRepository).save(offer.capture());
@@ -101,7 +108,7 @@ class DispatchServiceTest {
         when(riderRepository.findById(unavailableId)).thenReturn(Optional.of(unavailable));
         when(riderRepository.findById(eligibleId)).thenReturn(Optional.of(eligible));
 
-        service.dispatchOrder(orderId);
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.OFFER_CREATED);
 
         ArgumentCaptor<DispatchOffer> offer = ArgumentCaptor.forClass(DispatchOffer.class);
         verify(offerRepository).save(offer.capture());
@@ -113,10 +120,58 @@ class DispatchServiceTest {
         when(offerRepository.findByOrderIdAndStatus(orderId, DispatchOfferStatus.PENDING))
                 .thenReturn(Optional.of(org.mockito.Mockito.mock(DispatchOffer.class)));
 
-        service.dispatchOrder(orderId);
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.COMPLETE);
 
         verify(offerRepository, never()).save(any());
         verify(locationStore, never()).findNearbyOnlineRiders(any(Double.class), any(Double.class), any(Double.class), any(Integer.class));
+        verify(outboxEventRepository, never()).save(any());
+    }
+
+    @Test
+    void noEligibleRiderStaysRetryableWithoutAnotherOutboxRowWhenOneIsAlreadyPending() {
+        when(locationStore.findNearbyOnlineRiders(anyDouble(), anyDouble(), anyDouble(), eq(100))).thenReturn(List.of());
+        when(outboxEventRepository.existsByAggregateIdAndEventTypeAndStatus(
+                orderId, OrderService.OUTBOX_EVENT_ORDER_READY, OutboxStatus.PENDING)).thenReturn(true);
+
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.RETRY_LATER);
+
+        verify(offerRepository, never()).save(any());
+        verify(outboxEventRepository, never()).save(any());
+    }
+
+    @Test
+    void noEligibleRiderInsertsOnePendingOutboxEventWhenNoneExists() {
+        when(locationStore.findNearbyOnlineRiders(anyDouble(), anyDouble(), anyDouble(), eq(100))).thenReturn(List.of());
+        when(outboxEventRepository.existsByAggregateIdAndEventTypeAndStatus(
+                orderId, OrderService.OUTBOX_EVENT_ORDER_READY, OutboxStatus.PENDING)).thenReturn(false);
+
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.RETRY_LATER);
+
+        verify(outboxEventRepository).save(any());
+        verify(offerRepository, never()).save(any());
+    }
+
+    @Test
+    void cancelledOrAssignedOrderDoesNotRetry() {
+        order.applyTransition(OrderStatus.CANCELLED, now);
+
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.COMPLETE);
+
+        order.assignRider(rider(UUID.randomUUID(), 1));
+        order.applyTransition(OrderStatus.READY, now);
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.COMPLETE);
+        verify(outboxEventRepository, never()).save(any());
+        verify(offerRepository, never()).save(any());
+    }
+
+    @Test
+    void exhaustedOfferAttemptsDoNotScheduleAnotherRetry() {
+        when(offerRepository.countByOrderId(orderId)).thenReturn(60L);
+
+        assertThat(service.dispatchOrder(orderId)).isEqualTo(DispatchService.DispatchOutcome.COMPLETE);
+
+        verify(outboxEventRepository, never()).save(any());
+        verify(locationStore, never()).findNearbyOnlineRiders(anyDouble(), anyDouble(), anyDouble(), anyInt());
     }
 
     private Rider rider(UUID id, int capacity) {

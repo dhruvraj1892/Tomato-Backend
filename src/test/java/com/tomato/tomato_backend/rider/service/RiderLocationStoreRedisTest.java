@@ -125,6 +125,24 @@ class RiderLocationStoreRedisTest {
         assertThat(store.getLastLocation(riderId)).isEmpty();
     }
 
+    @Test
+    void evictionDoesNotDeleteRiderThatRefreshedLocationBeforeAtomicCheck() {
+        UUID riderId = UUID.randomUUID();
+        long staleCutoffMs = now.minusSeconds(60).toEpochMilli();
+        assertThat(store.recordLocation(riderId, 12.9750, 77.5990, now, 1L)).isTrue();
+
+        // Simulate a concurrent fresh ping arriving between rangeByScore and atomic eviction.
+        assertThat(store.recordLocation(riderId, 12.9800, 77.6050, now.plusSeconds(5), 2L)).isTrue();
+
+        assertThat(store.evictIfStale(riderId, staleCutoffMs)).isFalse();
+        Point position = store.getLastLocation(riderId).orElseThrow();
+        assertThat(position.getY()).isCloseTo(12.9800, within(0.0001));
+        assertThat(position.getX()).isCloseTo(77.6050, within(0.0001));
+        assertThat(store.isOnline(riderId)).isTrue();
+        assertThat(redisTemplate.hasKey(RiderLocationStore.HEARTBEAT_KEY_PREFIX + riderId)).isTrue();
+        assertThat(redisTemplate.hasKey(RiderLocationStore.META_KEY_PREFIX + riderId)).isTrue();
+    }
+
     private long ttlSeconds(String key) {
         Long ttl = redisTemplate.getExpire(key, TimeUnit.SECONDS);
         assertThat(ttl).isNotNull();

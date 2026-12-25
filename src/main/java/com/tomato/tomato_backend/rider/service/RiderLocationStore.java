@@ -76,6 +76,34 @@ public class RiderLocationStore {
             """,
             Long.class);
 
+    /**
+     * Atomically evicts a rider from Redis presence keys only if last_seen is still at or
+     * before cutoffMs. Prevents a concurrent fresh ping from being deleted by cleanup.
+     * Leaves the version key untouched so delayed afterCommit writes cannot resurrect the rider.
+     */
+    private static final DefaultRedisScript<Long> EVICT_IF_STALE_SCRIPT = new DefaultRedisScript<>(
+            """
+            local geoKey = KEYS[1]
+            local lastSeenKey = KEYS[2]
+            local heartbeatKey = KEYS[3]
+            local metaKey = KEYS[4]
+
+            local riderId = ARGV[1]
+            local cutoffMs = tonumber(ARGV[2])
+
+            local score = redis.call('ZSCORE', lastSeenKey, riderId)
+            if (not score) or (tonumber(score) > cutoffMs) then
+              return 0
+            end
+
+            redis.call('ZREM', geoKey, riderId)
+            redis.call('ZREM', lastSeenKey, riderId)
+            redis.call('DEL', heartbeatKey)
+            redis.call('DEL', metaKey)
+            return 1
+            """,
+            Long.class);
+
     private final StringRedisTemplate redisTemplate;
     private final int offlineThresholdSeconds;
     private final Clock clock;
@@ -236,34 +264,44 @@ public class RiderLocationStore {
 
     /**
      * Removes riders silent for at least offlineThresholdSeconds from Redis GEO, last_seen,
-     * heartbeat, and metadata. The version key is intentionally left in place so a delayed
-     * afterCommit with a stale JPA version cannot re-insert GEO coordinates after eviction.
+     * heartbeat, and metadata. Each candidate is re-checked atomically in Lua so a concurrent
+     * fresh location update is never deleted. The version key is intentionally left in place so
+     * a delayed afterCommit with a stale JPA version cannot re-insert GEO coordinates after eviction.
      *
-     * @return UUIDs of evicted riders so callers can sync their DB status to OFFLINE.
+     * @return UUIDs of riders actually evicted so callers can sync their DB status to OFFLINE.
      */
     public List<UUID> evictOfflineRiders() {
         long cutoffMs = clock.instant().toEpochMilli() - (offlineThresholdSeconds * 1000L);
+        return evictOfflineRiders(cutoffMs);
+    }
+
+    public List<UUID> evictOfflineRiders(long cutoffMs) {
         Set<String> staleIds = redisTemplate.opsForZSet().rangeByScore(LAST_SEEN_KEY, Double.NEGATIVE_INFINITY, cutoffMs);
         if (staleIds == null || staleIds.isEmpty()) {
             return Collections.emptyList();
         }
 
         List<UUID> evicted = new ArrayList<>(staleIds.size());
-        byte[] geoKeyBytes = GEO_KEY.getBytes(StandardCharsets.UTF_8);
-        byte[] lastSeenKeyBytes = LAST_SEEN_KEY.getBytes(StandardCharsets.UTF_8);
-
-        redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
-            for (String id : staleIds) {
-                byte[] member = id.getBytes(StandardCharsets.UTF_8);
-                connection.zSetCommands().zRem(geoKeyBytes, member);
-                connection.zSetCommands().zRem(lastSeenKeyBytes, member);
-                connection.keyCommands().del((HEARTBEAT_KEY_PREFIX + id).getBytes(StandardCharsets.UTF_8));
-                connection.keyCommands().del((META_KEY_PREFIX + id).getBytes(StandardCharsets.UTF_8));
-                evicted.add(UUID.fromString(id));
+        for (String id : staleIds) {
+            UUID riderId = UUID.fromString(id);
+            if (evictIfStale(riderId, cutoffMs)) {
+                evicted.add(riderId);
             }
-            return null;
-        });
-
+        }
         return evicted;
+    }
+
+    boolean evictIfStale(UUID riderId, long cutoffMs) {
+        String id = riderId.toString();
+        Long removed = redisTemplate.execute(
+                EVICT_IF_STALE_SCRIPT,
+                List.of(
+                        GEO_KEY,
+                        LAST_SEEN_KEY,
+                        HEARTBEAT_KEY_PREFIX + id,
+                        META_KEY_PREFIX + id),
+                id,
+                Long.toString(cutoffMs));
+        return removed != null && removed == 1L;
     }
 }
