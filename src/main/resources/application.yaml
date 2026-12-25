@@ -50,7 +50,7 @@ spring:
         default-requeue-rejected: false
 
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${PORT:${SERVER_PORT:8080}}
   shutdown: graceful
 
 management:
@@ -107,3 +107,4 @@ app:
     api-key: ${LLM_API_KEY:}
     base-url: ${LLM_BASE_URL:}
     model: ${LLM_MODEL:}
+
